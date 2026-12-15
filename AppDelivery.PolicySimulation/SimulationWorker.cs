@@ -1,3 +1,5 @@
+using AppDelivery.Application;
+using AppDelivery.Domain;
 using AppDelivery.Infrastructure;
 
 namespace AppDelivery.PolicySimulation;
@@ -7,7 +9,7 @@ namespace AppDelivery.PolicySimulation;
 /// several instances are safe, since each request is claimed by one. After five failures in a row it pauses five minutes.
 /// </summary>
 public sealed class SimulationWorker(
-    PolicySimulationBook book, PolicySimulator simulator, SimulationState state,
+    PolicySimulationBook book, PolicySimulator simulator, SimulationState state, IActivityStore activity, ITenantContext tenant,
     IConfiguration configuration, ILogger<SimulationWorker> logger) : BackgroundService
 {
     private IConfigurationSection Section => configuration.GetSection("PolicySimulation");
@@ -40,6 +42,8 @@ public sealed class SimulationWorker(
                     continue;
                 }
 
+                // Intune and the tenant's database are read for this request's tenant (its workspace).
+                tenant.TenantId = work.Workspace;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 timeout.CancelAfter(TimeSpan.FromMinutes(Math.Max(1, Section.GetValue("TimeoutMinutes", 10))));
                 try
@@ -48,6 +52,7 @@ public sealed class SimulationWorker(
                         work.Request.App.Name, work.Request.App.Version, work.Request.Groups.Count, work.Workspace);
                     var result = await simulator.RunAsync(work.Workspace, work.Request, timeout.Token);
                     await book.FinishAsync(work.Id, result, stoppingToken);
+                    await RecordAsync(work.Workspace, work.Id, work.Request, KindOf(result.Readiness), Said(result), stoppingToken);
                     state.Done++;
                     state.LastResult = $"{work.Request.App.Name}: {result.Verdict} ({result.Seconds:0.#} s)";
                     failures = 0;
@@ -59,9 +64,15 @@ public sealed class SimulationWorker(
                         : ex.Message;
                     logger.LogWarning(ex, "Simulation {Id} failed", work.Id);
                     await book.FailAsync(work.Id, why, stoppingToken);
+                    await RecordAsync(work.Workspace, work.Id, work.Request, ActivityKind.SimulationInconclusive,
+                        $"Policy simulation failed: {why}", stoppingToken);
                     state.Failed++;
                     state.LastResult = $"{work.Request.App.Name}: failed";
                     failures++;
+                }
+                finally
+                {
+                    tenant.TenantId = Guid.Empty;
                 }
                 state.LastRun = DateTime.UtcNow;
 
@@ -84,6 +95,43 @@ public sealed class SimulationWorker(
                 state.Note = $"loop failed: {ex.Message}";
                 await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
             }
+        }
+    }
+
+    private static string KindOf(string readiness) => readiness switch
+    {
+        PolicySimulator.Ready => ActivityKind.SimulationReady,
+        PolicySimulator.Inconclusive => ActivityKind.SimulationInconclusive,
+        _ => ActivityKind.SimulationWarnings,
+    };
+
+    private static string Said(SimulationResult result) => result.Readiness switch
+    {
+        PolicySimulator.Ready => $"Policy simulation: ready. {result.Summary}",
+        PolicySimulator.NotReady => $"Policy simulation: blocked. {result.Summary}",
+        PolicySimulator.Inconclusive => $"Policy simulation: inconclusive. {result.Summary}",
+        _ => $"Policy simulation: ready with warnings. {result.Summary}",
+    };
+
+    /// <summary>The outcome in the activity log: the audit record, and a notification for those who need to act.</summary>
+    private async Task RecordAsync(Guid workspace, Guid run, SimulationRequest request, string kind, string detail, CancellationToken ct)
+    {
+        try
+        {
+            await activity.RecordAsync(new ActivityEvent
+            {
+                WorkspaceId = workspace,
+                Kind = kind,
+                App = request.App.Name,
+                Version = request.App.Version,
+                Detail = detail,
+                Reference = run,
+            }, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // The run is saved either way; a missing log line never fails it.
+            logger.LogWarning(ex, "Could not record simulation {Id} in the activity log", run);
         }
     }
 }
